@@ -9,6 +9,7 @@ compares it byte for byte so a short or torn write cannot slip past.
 
 import os
 import sys
+import tempfile
 
 # The pitch itself: one line, well under the 140-character cap. It
 # opens on the image (a bounty hunter armed with a compiler), lands
@@ -55,20 +56,51 @@ def write_entry(path, line):
     if directory:
         os.makedirs(directory, exist_ok=True)
     payload = line.encode("utf-8")
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "wb") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_path, path)
+    # A fixed "entry.txt.tmp" name could collide with a file the scorer
+    # pre-placed in the output directory (or a stale leftover from an
+    # earlier run owned by someone else), making the open fail. Ask the
+    # OS for a fresh, uniquely named temp file in the same directory
+    # instead, so the rename onto entry.txt stays on one filesystem
+    # and never fights over a predictable name.
+    handle = tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=directory or ".",
+        prefix=".entry-",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = handle.name
+    try:
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(path, 0o644)
     except OSError:
         pass  # best effort: the scorer may own the directory
-    with open(path, "rb") as handle:
-        written = handle.read()
+    with open(path, "rb") as read_handle:
+        written = read_handle.read()
     if written != payload:
         raise IOError("read-back mismatch: wrote %r, read %r" % (payload, written))
+    # Byte equality alone would also pass a payload that is somehow
+    # invalid as text, so decode strictly and re-run the full gate on
+    # the characters actually on disk: UTF-8 decodability, the
+    # 1-140 character count (characters, not bytes -- the em dash is
+    # three bytes but one character), and non-blankness.
+    decoded = written.decode("utf-8")
+    if not 1 <= len(decoded) <= MAX_CHARS:
+        raise IOError("read-back length %d outside gate" % len(decoded))
+    validate(decoded)
+    if decoded != line:
+        raise IOError("read-back text differs from the validated line")
     return len(payload)
 
 
